@@ -828,12 +828,120 @@ fn captured_tool_input_deltas_identical_and_checkpoint_resumes() {
     assert!(matches!(session::plan(&r, &map), session::Plan::Resume(_)));
 }
 #[test]
-fn normalized_assistant_input_does_not_replace_streamed_input() {
+fn eligible_array_string_input_repairs_delivery_and_skips_checkpoint() {
     for stream in [false, true] {
         for with_events in [false, true] {
             let mut r = request(stream);
             r.tools = vec![
                 json!({"name":"collect","input_schema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"string"}}}}}),
+            ];
+            let (mut e, _) =
+                Exchange::new(r.clone(), &SessionMap::default(), Config::new("/empty"), 0);
+            let raw = json!({"items":"[\"a\"]"});
+            let normalized = json!({"items":["a"]});
+            let mut actions = vec![];
+            if with_events {
+                actions.extend(begin(&mut e));
+                let emitted = event(
+                    &mut e,
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"mcp__oc__collect","input":{}}}),
+                );
+                if stream {
+                    // An eligible block is held back, not forwarded, until it stops.
+                    assert!(!emitted.iter().any(|a| matches!(a, Action::Emit(_))));
+                }
+                actions.extend(emitted);
+                let delta = json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":raw.to_string()}});
+                let emitted = event(&mut e, delta.clone());
+                if stream {
+                    assert!(!emitted.iter().any(|a| matches!(a, Action::Emit(_))));
+                }
+                actions.extend(emitted);
+            }
+            actions.extend(out(&mut e, json!({"type":"assistant","uuid":"normalized","session_id":"fork","message":{"content":[{"type":"tool_use","id":"call","name":"mcp__oc__collect","input":normalized}]}})));
+            if with_events {
+                let released = event(&mut e, json!({"type":"content_block_stop","index":0}));
+                if stream {
+                    let names = released
+                        .iter()
+                        .filter_map(|a| match a {
+                            Action::Emit(ev) => Some(ev.event.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        names,
+                        [
+                            "content_block_start",
+                            "content_block_delta",
+                            "content_block_stop"
+                        ],
+                        "stream={stream}"
+                    );
+                    let start = released.iter().find_map(|a| match a {
+                        Action::Emit(ev) if ev.event == "content_block_start" => {
+                            Some(&ev.data["content_block"]["input"])
+                        }
+                        _ => None,
+                    });
+                    // With argument fragments present the start stays as sent
+                    // and the corrected arguments travel as one complete delta,
+                    // so accumulating clients do not see duplicated content.
+                    assert_eq!(start, Some(&json!({})), "start input unchanged");
+                    let delta = released.iter().find_map(|a| match a {
+                        Action::Emit(ev) if ev.event == "content_block_delta" => Some(ev),
+                        _ => None,
+                    });
+                    assert_eq!(
+                        delta.map(|ev| &ev.data["delta"]["partial_json"]),
+                        Some(&json!(normalized.to_string())),
+                        "corrected arguments travel as a complete delta"
+                    );
+                    let index = delta.and_then(|ev| ev.data["index"].as_u64());
+                    assert_eq!(index, Some(0), "identity preserved");
+                }
+                actions.extend(released);
+                actions.extend(event(
+                    &mut e,
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                ));
+            }
+            actions.extend(success(&mut e));
+            actions.extend(reap(&mut e));
+            // A turn that delivers an already-typed array is unchanged and
+            // keeps checkpoint eligibility; every combination whose delivered
+            // arguments clod repaired must not checkpoint.
+            if !with_events {
+                assert!(
+                    matches!(effect(&actions), MapEffect::Commit(_)),
+                    "unchanged turn keeps checkpoint eligibility: stream={stream}"
+                );
+            } else {
+                assert!(
+                    matches!(effect(&actions), MapEffect::Discard),
+                    "a repaired turn must not checkpoint: stream={stream}, with_events={with_events}"
+                );
+            }
+            if !stream {
+                let body = actions
+                    .iter()
+                    .find_map(|a| match a {
+                        Action::RespondJson(200, body) => Some(body),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(&body["content"][0]["input"], &normalized);
+            }
+        }
+    }
+}
+#[test]
+fn non_eligible_input_keeps_raw_and_assistant_record_does_not_replace_it() {
+    for stream in [false, true] {
+        for with_events in [false, true] {
+            let mut r = request(stream);
+            r.tools = vec![
+                json!({"name":"collect","input_schema":{"type":"object","properties":{"items":{"type":"string"}}}}),
             ];
             let (mut e, _) =
                 Exchange::new(r.clone(), &SessionMap::default(), Config::new("/empty"), 0);

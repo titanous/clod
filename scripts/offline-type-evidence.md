@@ -11,12 +11,12 @@ The existing `scripts/capture.mjs` is unsuitable here: it imports SDK/Zod from `
 From repository root:
 
 ```sh
-cargo test --offline -p clod-core --test offline_type_evidence --test tool_batches --test bare_tools --test live_resume -- --nocapture
+cargo test --offline -p clod-core --test offline_type_evidence --test tool_batches --test bare_tools --test live_resume --test array_repair -- --nocapture
 ```
 
-Observed: 13 passed, 0 failed, 0 ignored. No ignored live tests were selected.
+Observed: 19 passed, 0 failed, 0 ignored. No ignored live tests were selected.
 
-New test: `crates/clod-core/tests/offline_type_evidence.rs`.
+New tests: `crates/clod-core/tests/offline_type_evidence.rs`, the SSE lifecycle coverage in `crates/clod-core/tests/array_repair.rs`, and the batch repair case in `crates/clod-core/tests/tool_batches.rs`.
 
 ### MCP schema boundary
 
@@ -37,17 +37,19 @@ The new test exercises a two-call batch for each cross-product of streaming/nons
 1. `{ "items": ["a","b"], "count": 2.5, "limit": 3 }`
 2. `{ "items": "[\"a\",\"b\"]", "count": "2.5", "limit": "3" }`
 
-For both names, the client sees tool name `probe`: the known prefix is removed; an already bare name remains bare. Call IDs remain distinct. For streaming, input JSON deltas fragmented inside tokens concatenate **byte-for-byte** to the original text, including whitespace. For nonstreaming, the corresponding parsed JSON values are unchanged. Input 1 retains array/number/integer values; input 2 retains strings, including JSON-looking array text. There is no array/numeric coercion or schema validation at this boundary.
+For both names, the client sees tool name `probe`: the known prefix is removed; an already bare name remains bare. Call IDs remain distinct. Input 1 is delivered unchanged: its array/number/integer values are sent as received, and for streaming its fragmented input deltas still concatenate **byte-for-byte** to the original text, including whitespace. Input 2 repairs only its declared-array field `items` (`properties.items.type: "array"`): the client receives `items` as the actual array `["a","b"]`, while its string `count`/`limit` values stay strings. On the streaming path the repaired block releases one complete corrected `input_json_delta` at its `content_block_stop` instead of its raw fragments; on the nonstreaming path the parsed response carries the same values. No coercion, validation, or repair happens beyond this declared-array decode; the decision rules are documented in `docs/protocol.md` ("String-encoded array arguments: schema-driven repair").
 
-The existing `tool_batches` tests additionally verify string-encoded array preservation, three-call typed batches, escaped/newline scalar strings, client-result propagation, and checkpoint outcomes:
+The `tool_batches` tests additionally verify declared-array repair inside a batch — `string_encoded_array_fields_repair_in_a_batch`: `progress_update`'s declared-array `completed`/`remaining` fields arrive as JSON-encoded strings (including `"[]"`) and reach the client as real arrays under both name shapes and both transports, with the streaming path releasing one complete corrected delta — plus three-call typed batches, escaped/newline scalar strings (`file_edit_search_replace`'s array-looking `new_string` stays a string), client-result propagation, and checkpoint outcomes:
 
 - Prefixed batch: checkpoint commits; all three real client results appear in resumed stdin.
 - Bare batch with CLI error results interleaved before subsequent tool records: checkpoint discards with `ToolResultBeforeLastToolCall`; follow-up is fresh replay containing every real client result, not CLI error placeholders.
 - Single bare call or bare errors only after all tool records: existing safety gates allow checkpoint.
 - Mixed bare/prefixed turn: discards with `MixedBareAndPrefixedToolCalls` (`bare_tools` test).
 
+The `array_repair` integration tests cover the SSE lifecycle edges of the repair: an interleaved block flushes the held call raw in original event order with unchanged-turn checkpoint eligibility preserved (`interleaved_block_flushes_held_raw_in_order`); a still-open eligible block at the turn boundary flushes raw before the terminal events without repair or a fabricated stop (`missing_stop_flushes_raw_before_boundary_without_repair`); abort before stop keeps the existing unsuccessful termination (`abort_before_stop_keeps_unsuccessful_termination`); empty deltas over nonempty start input still repair (`empty_deltas_repair_the_start_input`); undecodable, malformed, and wrongly typed string decodes stay raw (`undecodable_malformed_and_wrongly_typed_values_stay_raw`); and a mixed batch repairs only declared-array fields (`mixed_batch_repairs_only_declared_array_fields`).
+
 ## Evidence boundary / remaining uncertainty
 
 Existing batch regressions synthesize the interleaved ordering based on prior observations; they do not execute a CLI or independently re-prove ancestry in its saved transcript. `fixtures/live/bare-lookup.ndjson` is a documented sanitized real single-call stdout capture, with explicit provenance in `fixtures/live/README.md`; it is not a numeric or string-array reproduction. The replay suite verifies captured live tool output and follow-up planning, not live provider behavior.
 
-`docs/protocol.md` reports historical string-encoded arrays already present in CLI transcript inputs, but that is not evidence of whether the model produced strings or the CLI transformed a typed provider response. The inspected upstream recorder captures request bodies and error responses, not successful raw provider SSE. Without a safely confined CLI and scripted provider (or paired historical successful provider SSE plus CLI stdout), that attribution remains unproved. The offline tests establish only that clod does not introduce the conversion after CLI stdout and that its MCP schema retains the declared types.
+`docs/protocol.md` reports historical string-encoded arrays already present in CLI transcript inputs, but that is not evidence of whether the model produced strings or the CLI transformed a typed provider response. The inspected upstream recorder captures request bodies and error responses, not successful raw provider SSE. Without a safely confined CLI and scripted provider (or paired historical successful provider SSE plus CLI stdout), that attribution remains unproved. The offline tests establish that clod's MCP schema retains the declared types and that, at its tool response boundary, declared-array string values are decoded for delivery while every other value is forwarded unchanged. The checkpoint exclusion for repaired turns (`RepairedToolInput`) and the two-turn fresh-replay behavior are covered by the exchange unit tests and the deterministic two-turn shell test in `crates/clod/tests/shell.rs`; no live validation was performed.

@@ -71,7 +71,7 @@ fn calls() -> Vec<(&'static str, &'static str, Value)> {
     ]
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
     /// Prefixed names: hooks are held, so CLI results follow every tool record.
     Prefixed,
@@ -282,25 +282,32 @@ fn batch_preserves_typed_inputs_names_and_ids_json() {
     }
 }
 
-/// A model that emits an array argument as a string containing JSON array text
-/// must reach the client unchanged: clod neither repairs nor rejects it.
+/// A model that emits a declared-array argument as a string containing JSON
+/// array text reaches the client as the actual array, in a batch context and
+/// under both name shapes; the decoded value matches the typed call exactly.
 #[test]
-fn string_encoded_array_is_forwarded_unchanged() {
-    let calls = vec![(
+fn string_encoded_array_fields_repair_in_a_batch() {
+    let raw_calls = vec![(
         "toolu_s",
         "progress_update",
         json!({"phase": "investigating", "completed": "[\"read exchange.rs\", \"ran tests\"]", "remaining": "[]"}),
+    )];
+    let expected = vec![(
+        "toolu_s",
+        "progress_update",
+        json!({"phase": "investigating", "completed": ["read exchange.rs", "ran tests"], "remaining": []}),
     )];
     for stream in [true, false] {
         for shape in [Shape::Prefixed, Shape::BareInterleaved] {
             let turn = run(
                 request_body(stream, first_user()),
                 &SessionMap::default(),
-                &stdout(&calls, &raw(&calls), shape),
+                &stdout(&raw_calls, &raw(&raw_calls), shape),
             );
-            let blocks = if stream {
-                // The raw fragments are forwarded byte-for-byte.
-                let sent: String = turn
+            if stream {
+                // The eligible block is held, then released at its stop as one
+                // complete corrected delta.
+                let sent: Vec<String> = turn
                     .actions
                     .iter()
                     .filter_map(|a| match a {
@@ -313,7 +320,13 @@ fn string_encoded_array_is_forwarded_unchanged() {
                         _ => None,
                     })
                     .collect();
-                assert_eq!(sent, raw(&calls)[0]);
+                assert_eq!(
+                    sent,
+                    [expected[0].2.to_string()],
+                    "stream={stream}, shape={shape:?}"
+                );
+            }
+            let blocks = if stream {
                 client_blocks_from_sse(&turn.actions)
             } else {
                 json_response(&turn.actions)["content"]
@@ -321,9 +334,9 @@ fn string_encoded_array_is_forwarded_unchanged() {
                     .unwrap()
                     .clone()
             };
-            assert_blocks(&blocks, &calls);
-            assert!(blocks[0]["input"]["completed"].is_string());
-            assert_eq!(blocks[0]["input"]["remaining"], "[]");
+            assert_blocks(&blocks, &expected);
+            assert!(blocks[0]["input"]["completed"].is_array());
+            assert_eq!(blocks[0]["input"]["remaining"], json!([]));
         }
     }
 }

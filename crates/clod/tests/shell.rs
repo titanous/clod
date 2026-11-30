@@ -760,3 +760,165 @@ async fn shell_disconnect_kills() {
     // The timeout above bounds the process-exit observation. A second wall-clock
     // check here can fail solely because the task is rescheduled at the deadline.
 }
+
+/// A question call whose declared-array argument arrives as a JSON-encoded
+/// string, streamed in two fragments like a real CLI transcript.
+fn question_call_fixture(input: Value, session: &str) -> Vec<Value> {
+    let text = input.to_string();
+    let (head, tail) = text.split_at(text.len() / 2);
+    vec![
+        json!({"dir":"out","line":{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg","type":"message","role":"assistant","model":"m","content":[]}}}}),
+        json!({"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_q1","name":"mcp__oc__ask_user_question","input":{}}}}}),
+        json!({"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}}}),
+        json!({"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":head}}}}),
+        json!({"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":tail}}}}),
+        json!({"dir":"out","line":{"type":"assistant","uuid":"u-q1","session_id":session,"message":{"id":"msg","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_q1","name":"mcp__oc__ask_user_question","input":input}]}}}),
+        json!({"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_stop","index":0}}}),
+        json!({"dir":"out","line":{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{}}}}),
+        json!({"dir":"out","line":{"type":"stream_event","event":{"type":"message_stop"}}}),
+        json!({"dir":"out","line":{"type":"result","subtype":"success","is_error":false,"session_id":session,"usage":{}}}),
+    ]
+}
+fn answer_fixture(session: &str) -> Vec<Value> {
+    vec![
+        json!({"dir":"out","line":{"type":"assistant","uuid":"u-a1","session_id":session,"message":{"id":"msg","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Red."}]}}}),
+        json!({"dir":"out","line":{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{}}}}),
+        json!({"dir":"out","line":{"type":"stream_event","event":{"type":"message_stop"}}}),
+        json!({"dir":"out","line":{"type":"result","subtype":"success","is_error":false,"session_id":session,"usage":{}}}),
+    ]
+}
+fn write_script(path: &std::path::Path, lines: &[Value]) {
+    fs::write(
+        path,
+        lines
+            .iter()
+            .map(|line| line.to_string() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+}
+fn question_request() -> Value {
+    json!({"model":"m","max_tokens":64,"stream":false,
+        "messages":[{"role":"user","content":"Favorite color?"}],
+        "tools":[{"name":"ask_user_question","description":"ask","input_schema":{"type":"object","properties":{
+            "questions":{"type":"array","items":{"type":"object"}}}}}]})
+}
+/// The client's follow-up: it echoes the tool call exactly as clod delivered
+/// it, with a real answer for the same tool ID.
+fn question_follow_up() -> Value {
+    let mut body = question_request();
+    body["messages"] = json!([
+        {"role":"user","content":"Favorite color?"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"toolu_q1","name":"ask_user_question",
+            "input":{"questions":[{"question":"Favorite color?","options":["Red","Blue"]}]}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_q1","content":"Red"}]},
+    ]);
+    body
+}
+#[tokio::test]
+async fn shell_repaired_question_array_delivers_array_and_replays_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let question = dir.path().join("question.ndjson");
+    let answer = dir.path().join("answer.ndjson");
+    let encoded =
+        json!({"questions": r#"[{"question":"Favorite color?","options":["Red","Blue"]}]"#});
+    let decoded = json!({"questions": [{"question":"Favorite color?","options":["Red","Blue"]}]});
+    write_script(&question, &question_call_fixture(encoded, "sess-q"));
+    write_script(&answer, &answer_fixture("sess-q"));
+    let server = Server::start(
+        json!({"fixture": question, "eof": true}),
+        None,
+        false,
+        false,
+    )
+    .await;
+    let first = server.success(&question_request()).await;
+    assert_eq!(first["stop_reason"], "tool_use");
+    assert_eq!(first["content"][0]["name"], "ask_user_question");
+    assert_eq!(
+        first["content"][0]["input"], decoded,
+        "the client receives the actual array"
+    );
+    // A repaired turn never checkpoints, so turn 2 replays fresh with the
+    // corrected call and the real client result. Swap the fresh script the
+    // next spawn will read.
+    fs::write(
+        &server.scenario,
+        json!({"fresh": {"fixture": answer, "eof": true}, "resume": Value::Null}).to_string(),
+    )
+    .unwrap();
+    let second = server.success(&question_follow_up()).await;
+    assert_eq!(second["content"][0]["text"], "Red.");
+    assert_eq!(second["stop_reason"], "end_turn");
+    let logs = server.wait_logs(|logs| logs.len() == 2).await;
+    assert!(
+        !logs[1][0]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "--resume"),
+        "a repaired turn replays fresh, not via native resume"
+    );
+    // Fresh replay renders the prior conversation as history text inside one
+    // user stdin line, not as native tool_result blocks.
+    let replay = logs[1]
+        .iter()
+        .filter_map(|record| {
+            let line = &record["stdin"];
+            (line["type"] == "user").then(|| {
+                line["message"]["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<String>()
+            })
+        })
+        .next()
+        .unwrap();
+    assert!(
+        replay.contains(r#""input":{"questions":["#),
+        "the fresh replay renders the repaired (decoded) call, got:\n{replay}"
+    );
+    assert_eq!(
+        replay.matches(r#""tool_use_id":"toolu_q1""#).count(),
+        1,
+        "the real client result replays exactly once"
+    );
+    assert!(
+        replay.contains("Red"),
+        "the client result payload is replayed into the fresh session"
+    );
+}
+#[tokio::test]
+async fn shell_unchanged_question_array_resumes_normally() {
+    let dir = tempfile::tempdir().unwrap();
+    let question = dir.path().join("question.ndjson");
+    let answer = dir.path().join("answer.ndjson");
+    let typed = json!({"questions": [{"question":"Favorite color?","options":["Red","Blue"]}]});
+    write_script(&question, &question_call_fixture(typed.clone(), "sess-q"));
+    write_script(&answer, &answer_fixture("sess-q"));
+    let server = Server::start(
+        json!({"fixture": question, "eof": true}),
+        Some(json!({"fixture": answer, "eof": true})),
+        false,
+        false,
+    )
+    .await;
+    let first = server.success(&question_request()).await;
+    assert_eq!(
+        first["content"][0]["input"], typed,
+        "an unchanged valid call is delivered unchanged"
+    );
+    let second = server.success(&question_follow_up()).await;
+    assert_eq!(second["content"][0]["text"], "Red.");
+    let logs = server.wait_logs(|logs| logs.len() == 2).await;
+    assert!(
+        logs[1][0]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "--resume"),
+        "an unchanged valid call still resumes under existing conditions"
+    );
+}
