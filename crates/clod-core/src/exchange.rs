@@ -1,7 +1,7 @@
 //! I/O-free lifecycle. All response, retry and map decisions belong here.
 use crate::{
     protocol::{self, Record},
-    replay,
+    repair, replay,
     request::{Content, Message, Request, TOOL_PREFIX},
     session::{self, Checkpoint, Final, MapEffect, Plan, SessionMap},
     spawn::{self, Config, SpawnSpec},
@@ -34,6 +34,20 @@ pub enum Action {
     Done(Final),
     /// Diagnostic only; the shell logs it without making a decision.
     Warning(String),
+}
+/// A streamed tool_use block held back until its `content_block_stop` so the
+/// one settle decision there can deliver an eligible string-encoded array
+/// argument corrected in every delivery format, or the block raw everywhere.
+#[derive(Clone, Debug)]
+struct Held {
+    index: u64,
+    /// Position of this block in `streamed_content`, fixed when the block
+    /// started; every per-block decision key uses this position so corrected
+    /// arguments can never cross between blocks that share a tool-use id.
+    position: usize,
+    fields: Vec<String>,
+    start: Value,
+    deltas: Vec<Value>,
 }
 #[derive(Debug)]
 pub struct Exchange {
@@ -81,10 +95,28 @@ pub struct Exchange {
     done_count: u8,
     streamed: BTreeSet<String>,
     recorded: BTreeSet<String>,
+    /// Original wire tool name per block id, captured before prefix stripping.
+    wire_names: alloc::collections::BTreeMap<String, String>,
+    /// Blocks already delivered as raw passthrough by a fallback path,
+    /// keyed by streamed block position; their arguments are never repaired
+    /// again at the result boundary.
+    raw_passthrough: BTreeSet<usize>,
+    held: Option<Held>,
+    /// Corrected input per streamed block position, fixed by the single
+    /// settle decision at that block's `content_block_stop` and applied to
+    /// every delivery format alike.
+    corrected_inputs: alloc::collections::BTreeMap<usize, Value>,
+    /// A delivered tool argument was repaired; the turn must not checkpoint.
+    repaired: bool,
     content: Vec<Value>,
     streamed_content: Vec<Value>,
     content_indexes: alloc::collections::BTreeMap<u64, usize>,
-    input_fragments: alloc::collections::BTreeMap<String, String>,
+    /// Argument fragments per streamed block position.
+    input_fragments: alloc::collections::BTreeMap<usize, String>,
+    /// Block positions whose stream carried an `input_json_delta` with an
+    /// absent or non-string `partial_json`. That malformed record is not an
+    /// empty fragment: it suppresses repair for the block on every transport.
+    malformed_fragments: BTreeSet<usize>,
     message: Value,
     terminal: Value,
     assistant_stop_reason: Option<String>,
@@ -150,10 +182,16 @@ impl Exchange {
             done_count: 0,
             streamed: BTreeSet::new(),
             recorded: BTreeSet::new(),
+            wire_names: alloc::collections::BTreeMap::new(),
+            raw_passthrough: BTreeSet::new(),
+            held: None,
+            corrected_inputs: alloc::collections::BTreeMap::new(),
+            repaired: false,
             content: vec![],
             streamed_content: vec![],
             content_indexes: alloc::collections::BTreeMap::new(),
             input_fragments: alloc::collections::BTreeMap::new(),
+            malformed_fragments: BTreeSet::new(),
             message: Value::Null,
             terminal: json!({"type":"message_delta","delta":{"stop_reason":null,"stop_sequence":null},"usage":{"output_tokens":0}}),
             assistant_stop_reason: None,
@@ -286,6 +324,130 @@ impl Exchange {
             .map(|id| Action::WriteStdin(protocol::deny(&id)))
             .collect()
     }
+    /// Delivers a held block without repair, in its original event order, and
+    /// records it so the result boundary will not repair it either. The raw
+    /// disposition applies to both transports; only a streaming exchange also
+    /// emits the original events here.
+    fn flush_held(&mut self, actions: &mut Vec<Action>) {
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        self.raw_passthrough.insert(held.position);
+        if !self.request.stream {
+            return;
+        }
+        actions.push(Action::Emit(SseEvent::new(
+            "content_block_start",
+            held.start,
+        )));
+        for delta in held.deltas {
+            actions.push(Action::Emit(SseEvent::new("content_block_delta", delta)));
+        }
+    }
+    /// The held block stopped normally: the one settle decision here governs
+    /// SSE delivery, JSON delivery and checkpointing alike. When the assembled
+    /// input repairs, corrected arguments are delivered everywhere; otherwise
+    /// the block passes through raw everywhere. A client accumulator favors
+    /// nonempty deltas, so corrected arguments travel as a complete delta when
+    /// fragments exist and as the start input otherwise.
+    fn settle_held(&mut self, held: Held, stop: &Value) -> Vec<Action> {
+        let fragment = self.input_fragments.get(&held.position);
+        let has_fragments = fragment.is_some_and(|text| !text.is_empty());
+        let assembled = match fragment {
+            Some(text) if !text.is_empty() => serde_json::from_str::<Value>(text).ok(),
+            _ => Some(held.start["content_block"]["input"].clone()),
+        };
+        // A malformed delta payload must not silently erase itself by
+        // authorizing repair from the start input; the block stays raw.
+        // Rewriting the assembled object as one complete delta must not alter
+        // any numeric token that raw fragment passthrough would deliver
+        // exactly; skip repair when that round trip is not lossless.
+        let repairable = !self.malformed_fragments.contains(&held.position)
+            && (!has_fragments || fragment.is_some_and(|text| repair::numbers_round_trip(text)));
+        let corrected = if repairable {
+            assembled.and_then(|input| repair::repair(&input, &held.fields))
+        } else {
+            None
+        };
+        let mut actions = Vec::new();
+        match corrected {
+            Some(input) => {
+                // Both transports receive these arguments corrected, so both
+                // treat the turn as repaired at the checkpoint.
+                self.corrected_inputs.insert(held.position, input.clone());
+                self.repaired = true;
+                if self.request.stream {
+                    if has_fragments {
+                        actions.push(Action::Emit(SseEvent::new(
+                            "content_block_start",
+                            held.start,
+                        )));
+                        actions.push(Action::Emit(SseEvent::new(
+                            "content_block_delta",
+                            json!({"type":"content_block_delta","index":held.index,
+                                "delta":{"type":"input_json_delta","partial_json":input.to_string()}}),
+                        )));
+                    } else {
+                        let mut start = held.start;
+                        start["content_block"]["input"] = input;
+                        actions.push(Action::Emit(SseEvent::new("content_block_start", start)));
+                    }
+                }
+            }
+            None => {
+                self.raw_passthrough.insert(held.position);
+                if self.request.stream {
+                    actions.push(Action::Emit(SseEvent::new(
+                        "content_block_start",
+                        held.start,
+                    )));
+                    for delta in held.deltas {
+                        actions.push(Action::Emit(SseEvent::new("content_block_delta", delta)));
+                    }
+                }
+            }
+        }
+        if self.request.stream {
+            actions.push(Action::Emit(SseEvent::new(
+                "content_block_stop",
+                stop.clone(),
+            )));
+        }
+        actions
+    }
+    /// Final-only fallback: repairs tool calls that arrived solely through an
+    /// assistant record, without streamed content. Streamed blocks carry the
+    /// decision fixed at their `content_block_stop` and are never second-guessed
+    /// here, and blocks already delivered raw by a fallback keep their exact
+    /// arguments. Positions align with the streamed content here: raw
+    /// passthrough is only populated when `content` is that content cloned.
+    fn repair_delivered(&mut self) {
+        let mut fixes = Vec::new();
+        for (position, block) in self.content.iter().enumerate() {
+            if block["type"] != "tool_use" {
+                continue;
+            }
+            let Some(id) = block["id"].as_str() else {
+                continue;
+            };
+            if self.streamed.contains(id) || self.raw_passthrough.contains(&position) {
+                continue;
+            }
+            let Some(name) = self.wire_names.get(id) else {
+                continue;
+            };
+            let Some(fields) = repair::eligible_fields(&self.request, name) else {
+                continue;
+            };
+            if let Some(input) = repair::repair(&block["input"], &fields) {
+                fixes.push((position, input));
+            }
+        }
+        for (position, input) in fixes {
+            self.content[position]["input"] = input;
+            self.repaired = true;
+        }
+    }
     pub fn on_stdout_line(&mut self, line: &str, now: u64) -> Vec<Action> {
         let record = match protocol::parse(line) {
             Ok(r) => r,
@@ -364,17 +526,22 @@ impl Exchange {
                 if self.multiple_messages {
                     return actions;
                 }
+                let mut forward = true;
                 match kind.as_str() {
                     "message_delta" => {
                         self.terminal = event;
                         self.generating = false;
                         self.boundary = true;
+                        // A block whose stop never arrived passes through raw
+                        // before the boundary, without repair or a synthetic stop.
+                        self.flush_held(&mut actions);
                         actions.extend(self.release());
                         return actions;
                     }
                     "message_stop" => {
                         self.generating = false;
                         self.boundary = true;
+                        self.flush_held(&mut actions);
                         actions.extend(self.release());
                         return actions;
                     }
@@ -387,6 +554,9 @@ impl Exchange {
                     }
                     "content_block_start" => {
                         self.generating = true;
+                        // Another block starting first: release a held block
+                        // raw in its original order rather than delaying it.
+                        self.flush_held(&mut actions);
                         let block = &mut event["content_block"];
                         self.bare_call |= block["type"] == "tool_use"
                             && block["name"].as_str().is_some_and(|name| {
@@ -401,18 +571,42 @@ impl Exchange {
                             && block["name"]
                                 .as_str()
                                 .is_some_and(|name| name.starts_with(TOOL_PREFIX));
+                        let wire_name = block["name"].as_str().map(String::from);
                         strip(block);
                         if block["type"] == "tool_use" {
                             if let Some(id) = block["id"].as_str() {
                                 self.streamed.insert(id.into());
+                                if let Some(name) = &wire_name {
+                                    self.wire_names.insert(id.to_string(), name.clone());
+                                }
                             }
                         }
+                        let is_tool_use = block["type"] == "tool_use";
                         let block = block.clone();
+                        // The position this block occupies in the streamed
+                        // content, before it is pushed.
+                        let position = self.streamed_content.len();
+                        let mut held = None;
+                        if is_tool_use {
+                            let fields = wire_name
+                                .as_deref()
+                                .and_then(|name| repair::eligible_fields(&self.request, name));
+                            if let Some(fields) = fields.filter(|fields| !fields.is_empty()) {
+                                held = Some(Held {
+                                    index: event["index"].as_u64().unwrap_or_default(),
+                                    position,
+                                    fields,
+                                    start: event.clone(),
+                                    deltas: vec![],
+                                });
+                            }
+                        }
                         if let Some(index) = event["index"].as_u64() {
-                            self.content_indexes
-                                .insert(index, self.streamed_content.len());
+                            self.content_indexes.insert(index, position);
                         }
                         self.streamed_content.push(block);
+                        forward &= held.is_none();
+                        self.held = held;
                     }
                     "content_block_delta" => {
                         let position = if let Some(index) = event["index"].as_u64() {
@@ -435,17 +629,53 @@ impl Exchange {
                                 block[target] = json!(text);
                             }
                             if delta["type"] == "input_json_delta" {
-                                let id = block["id"].as_str().unwrap_or("").to_string();
-                                self.input_fragments
-                                    .entry(id)
-                                    .or_default()
-                                    .push_str(delta["partial_json"].as_str().unwrap_or(""));
+                                let position =
+                                    position.expect("block resolved from a known position");
+                                match delta["partial_json"].as_str() {
+                                    Some(text) => {
+                                        self.input_fragments
+                                            .entry(position)
+                                            .or_default()
+                                            .push_str(text);
+                                    }
+                                    // An absent or non-string payload is a
+                                    // malformed record, not an empty fragment.
+                                    None => {
+                                        self.malformed_fragments.insert(position);
+                                    }
+                                }
                             }
+                        }
+                        // Any event for another block overtaking a held block
+                        // releases it raw first, preserving the original order.
+                        if matches!(
+                            &self.held,
+                            Some(held) if Some(held.index) != event["index"].as_u64()
+                        ) {
+                            self.flush_held(&mut actions);
+                        }
+                        if matches!(&self.held, Some(held) if Some(held.index) == event["index"].as_u64())
+                        {
+                            let held = self.held.as_mut().expect("held block checked");
+                            held.deltas.push(event.clone());
+                            forward = false;
+                        }
+                    }
+                    "content_block_stop" => {
+                        if matches!(&self.held, Some(held) if Some(held.index) == event["index"].as_u64())
+                        {
+                            let held = self.held.take().expect("held block checked");
+                            actions.extend(self.settle_held(held, &event));
+                            forward = false;
+                        } else if self.held.is_some() {
+                            // Another block's stop overtakes the held block:
+                            // release it raw in its original order first.
+                            self.flush_held(&mut actions);
                         }
                     }
                     _ => (),
                 }
-                if self.request.stream {
+                if self.request.stream && forward {
                     self.last_emit = now;
                     actions.push(Action::Emit(SseEvent::new(kind, event)));
                 }
@@ -535,6 +765,14 @@ impl Exchange {
                                 .is_some_and(|n| !n.starts_with(TOOL_PREFIX));
                             if let Some(id) = block["id"].as_str() {
                                 self.recorded.insert(id.into());
+                                // A streamed block keeps the wire name its
+                                // start event carried; a later record with the
+                                // same id cannot rewrite that identity.
+                                if let Some(name) = block["name"].as_str() {
+                                    self.wire_names
+                                        .entry(id.into())
+                                        .or_insert_with(|| name.into());
+                                }
                             }
                         }
                         strip(&mut block);
@@ -608,13 +846,26 @@ impl Exchange {
                     } else {
                         self.uuid.clone()
                     };
+                    let mut actions = Vec::new();
+                    if !self.gone {
+                        // A block whose stop never arrived passes through raw
+                        // before anything is assembled, so its raw disposition
+                        // governs every delivery format and the checkpoint.
+                        self.flush_held(&mut actions);
+                    }
                     let mut inputs_valid = true;
                     if !self.streamed_content.is_empty() {
-                        for block in &mut self.streamed_content {
-                            if let Some(fragment) = block["id"]
-                                .as_str()
-                                .and_then(|id| self.input_fragments.get(id))
-                            {
+                        for (position, block) in self.streamed_content.iter_mut().enumerate() {
+                            // The settle decision at the block's stop is the
+                            // one decision, bound to this block's position so
+                            // corrected arguments never cross a shared
+                            // tool-use id; raw passthrough keeps the streamed
+                            // arguments as assembled from its fragments.
+                            if let Some(input) = self.corrected_inputs.get(&position) {
+                                block["input"] = input.clone();
+                                continue;
+                            }
+                            if let Some(fragment) = self.input_fragments.get(&position) {
                                 // An empty delta is a valid no-argument call: retain the
                                 // content_block_start input rather than parsing empty JSON.
                                 if fragment.is_empty() {
@@ -628,6 +879,7 @@ impl Exchange {
                         }
                         self.content = self.streamed_content.clone();
                     }
+                    self.repair_delivered();
                     self.checkpoint_reason = if self.media_removed {
                         Some("MediaRemoved")
                     } else if self.multiple_messages {
@@ -638,6 +890,8 @@ impl Exchange {
                         Some("ToolResultBeforeLastToolCall")
                     } else if tools && !self.last_assistant_has_tool && self.tool_uuid.is_some() {
                         Some("TrailingContentAfterTool")
+                    } else if self.repaired {
+                        Some("RepairedToolInput")
                     } else if !inputs_valid {
                         Some("InvalidToolInput")
                     } else if uuid.as_ref().is_none_or(|s| s.is_empty()) {
@@ -696,7 +950,6 @@ impl Exchange {
                     if let Some(note) = media_note {
                         self.content.push(json!({"type":"text","text":note}));
                     }
-                    let mut actions = vec![];
                     if !self.gone {
                         if self.request.stream {
                             if !self.sse {

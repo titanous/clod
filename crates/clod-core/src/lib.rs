@@ -10,6 +10,7 @@ pub mod models;
 pub mod name_alignment;
 pub mod protocol;
 pub mod quota;
+pub mod repair;
 pub mod replay;
 pub mod request;
 pub mod security;
